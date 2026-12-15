@@ -140,7 +140,8 @@ function draw() {
             },
             label: ctx => {
               const metric = ctx.dataset.yAxisID === 'yRight' ? props.rightMetric ?? props.metric : props.metric
-              return `${ctx.dataset.label}: ${ctx.parsed.y ?? '—'} ${chartMetrics[metric].unit}`
+              const value = metric === 'temperature' ? ctx.parsed.y?.toPrecision(3) : ctx.parsed.y
+              return `${ctx.dataset.label}: ${value ?? '—'} ${chartMetrics[metric].unit}`
             },
           },
         },
