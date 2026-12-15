@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import type { Dashboard, Metric } from '../shared/types'
 import { downloadCsvFile } from './utils/csv'
+// 3行目付近に追加
+import { attachOutdoorTemperatureToExportRows } from './utils/environmentFormatter'
 import { chartMetrics as metrics, deviceColors, seriesColor, seriesColorOptions, type SeriesColors } from './utils/chartSeries'
 
 const config = useRuntimeConfig()
@@ -146,8 +148,10 @@ const mean = computed(() => {
 })
 const rows = computed(() => historyReady.value ? visible.value.flatMap(d => d.history.filter(p => p.temperature !== null || p.humidity !== null || p.illumination !== null).map(p => ({ ...p, device: d.name, id: d.id }))).sort((a,b) => b.timestamp.localeCompare(a.timestamp)).slice(0, 100) : [])
 
+// 151行目付近：csvDialog 関連を以下に置き換え
 const csvDialog = ref<HTMLDialogElement | null>(null)
 const csvMode = ref<'hourly' | 'raw'>('hourly')
+const includeOutdoorCsv = ref(true)
 const exporting = ref(false)
 const csvMessage = ref('')
 function openCsvDialog() {
@@ -160,19 +164,25 @@ async function handleExportCsv() {
   const requestedRange = range.value
   const requestedPeriod = period.value
   const deviceIds = visible.value.map(device => device.id)
+  const outdoorTemps = requestedRange && includeOutdoorCsv.value ? weather.value?.temperatures : undefined
   exporting.value = true
   csvMessage.value = ''
   try {
-    const rows = await $fetch<unknown[][]>('/api/export', {
+    const rawRows = await $fetch<unknown[][]>('/api/export', {
       method: 'POST', body: { mode, period: requestedPeriod, ...requestedRange, device_ids: deviceIds },
       timeout: 125000, retry: 0,
     })
-    if (!rows.length) {
+    if (!rawRows.length) {
       csvMessage.value = 'この期間に出力できる測定データがありません。'
       return
     }
+    const { headers, rows } = attachOutdoorTemperatureToExportRows(
+      rawRows,
+      outdoorTemps,
+      Boolean(outdoorTemps?.length)
+    )
     const dateLabel = requestedRange ? `${requestedRange.start}_${requestedRange.end}` : `${requestedPeriod}_${today.value}`
-    downloadCsvFile(['時刻(JST)', 'デバイス', '温度(°C)', '湿度(%)', '照度(lx)'], rows, `environment_${mode}_${dateLabel}.csv`)
+    downloadCsvFile(headers, rows, `environment_${mode}_${dateLabel}.csv`)
     csvDialog.value?.close()
   } catch {
     csvMessage.value = 'CSVを出力できませんでした。もう一度お試しください。'
@@ -180,6 +190,7 @@ async function handleExportCsv() {
     exporting.value = false
   }
 }
+
 
 function format(value?: number, digits = 1) { return value == null ? '—' : value.toLocaleString('ja-JP', { maximumFractionDigits: digits }) }
 function date(value?: string) { return value ? new Date(value).toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Tokyo' }) : '未取得' }
@@ -340,6 +351,9 @@ onBeforeUnmount(() => clearInterval(timer))
               <legend>出力するデータ</legend>
               <label><input v-model="csvMode" type="radio" value="hourly" autofocus> 1時間平均</label>
               <label><input v-model="csvMode" type="radio" value="raw"> 5分おきの生データ</label>
+              <label v-if="range && weather?.temperatures.length">
+                <input v-model="includeOutdoorCsv" type="checkbox"> 外気温（那覇）を含める
+              </label>
             </fieldset>
             <p v-if="csvMessage" role="status">{{ csvMessage }}</p>
             <div class="export-actions">

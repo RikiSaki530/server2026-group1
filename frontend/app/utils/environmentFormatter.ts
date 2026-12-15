@@ -8,6 +8,11 @@ export interface EnvironmentCsvTable {
   filename: string
 }
 
+export type OutdoorTemperaturePoint = {
+  timestamp: number
+  temperature: number
+}
+
 function getJstDateKey(value: Date | string): string {
   const date = typeof value === 'string' ? new Date(value) : value
   // 'sv-SE' ロケールは YYYY-MM-DD 形式を返す
@@ -71,5 +76,37 @@ export function formatEnvironmentTrendForCsv(
     headers,
     rows,
     filename: range ? `environment_${range.start}_${range.end}.csv` : `environment_${period}_${today}.csv`
+  }
+}
+
+export function attachOutdoorTemperatureToExportRows(
+  rawRows: unknown[][],
+  outdoorTemperatures?: OutdoorTemperaturePoint[],
+  includeOutdoor = true
+): { headers: string[]; rows: unknown[][] } {
+  const baseHeaders = ['時刻(JST)', 'デバイス', '温度(°C)', '湿度(%)', '照度(lx)']
+
+  if (!includeOutdoor || !outdoorTemperatures?.length) {
+    return { headers: baseHeaders, rows: rawRows }
+  }
+
+  // "YYYY/MM/DD HH" をキーにして外気温をマップ化
+  const outdoorByHourKey = new Map<string, number>()
+  for (const point of outdoorTemperatures) {
+    // formatJstDateTime は "YYYY/MM/DD HH:MM:SS" を返すため先頭13文字 ("YYYY/MM/DD HH") で時間単位を一致させる
+    const hourKey = formatJstDateTime(new Date(point.timestamp).toISOString()).slice(0, 13)
+    outdoorByHourKey.set(hourKey, point.temperature)
+  }
+
+  const mergedRows = rawRows.map(row => {
+    const timeStr = String(row[0] ?? '')
+    const hourKey = timeStr.slice(0, 13)
+    const outdoorTemp = outdoorByHourKey.get(hourKey)
+    return [...row, outdoorTemp ?? '']
+  })
+
+  return {
+    headers: [...baseHeaders, '外気温(°C)'],
+    rows: mergedRows
   }
 }
