@@ -11,6 +11,7 @@ async function collectNow() {
   if (collecting.value) return
   collecting.value = true
   collectionError.value = ''
+  dismissedDeviceIds.value = []
   try {
     await $fetch('/api/collect', { method: 'POST', timeout: 190000, retry: 0 })
   } catch (err: any) {
@@ -137,6 +138,158 @@ function selectPreset(days: number) {
   selectRange(start.toISOString().slice(0, 10), end)
 }
 const devices = computed(() => data.value?.devices || [])
+
+// 4Q 講義時間割（月〜金の時限枠と、曜日ごとの講義がある時限）
+const ILLUMINATION_THRESHOLD = 50
+const CONTINUOUS_DURATION_MS = 15 * 60 * 1000 //15の値を変更すると検知時間(分)を変更可能
+
+const PERIOD_TIMES: Record<number, { start: number; end: number }> = {
+  1: { start: 8 * 60 + 30, end: 10 * 60 + 0 },   // 1限 08:30〜10:00
+  2: { start: 10 * 60 + 20, end: 11 * 60 + 50 }, // 2限 10:20〜11:50
+  3: { start: 12 * 60 + 50, end: 14 * 60 + 20 }, // 3限 12:50〜14:20
+  4: { start: 14 * 60 + 40, end: 16 * 60 + 10 }, // 4限 14:40〜16:10
+  5: { start: 16 * 60 + 20, end: 17 * 60 + 50 }, // 5限 16:20〜17:50
+}
+
+type LectureSchedule = Record<string, number[]>
+
+// 残り1台の教室（火曜 1〜5限あり）
+const DEFAULT_LECTURE_PERIODS_4Q: LectureSchedule = {
+  Mon: [3, 4],          // 知能情報演習II (3・4限)
+  Tue: [1, 2, 3, 4, 5], // データサイエンス応用(1・2), 情報ネットワークI(3), エンジニアリングデザイン演習(4), 情報技術演習II(5)
+  Wed: [],              // 講義なし
+  Thu: [3],             // 離散数学 (3限)
+  Fri: [1, 2, 5],       // プログラミング基礎(1), プログラミング演習基礎(2), ネットワークセキュリティ(5)
+}
+
+// 清水寺お004・長谷寺ち002 の教室（火曜 4・5限なし）
+const ROOM_TWO_DEVICES_4Q: LectureSchedule = {
+  Mon: [3, 4],
+  Tue: [1, 2, 3],       // 4・5限は授業なし
+  Wed: [],
+  Thu: [3],
+  Fri: [1, 2, 5],
+}
+
+// 機器ID（念のため機器名もフォールバック）と時間割の対応表
+const DEVICE_SCHEDULES: Record<string, LectureSchedule> = {
+  '438a0119-479a-4312-9664-3ae408e595f2': ROOM_TWO_DEVICES_4Q, // 清水寺お004
+  '46c49076-e6c1-4a68-a2c2-dab24e1dffe4': ROOM_TWO_DEVICES_4Q, // 長谷寺ち002
+  '清水寺お004': ROOM_TWO_DEVICES_4Q,
+  '長谷寺ち002': ROOM_TWO_DEVICES_4Q,
+}
+
+function getScheduleForDevice(device: { id: string; name: string }): LectureSchedule {
+  return DEVICE_SCHEDULES[device.id] ?? DEVICE_SCHEDULES[device.name] ?? DEFAULT_LECTURE_PERIODS_4Q
+}
+
+function getJstDayAndMinutes(timestampMs: number) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Tokyo',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(timestampMs))
+  const weekday = parts.find(p => p.type === 'weekday')?.value ?? ''
+  const hour = Number(parts.find(p => p.type === 'hour')?.value ?? '0')
+  const minute = Number(parts.find(p => p.type === 'minute')?.value ?? '0')
+  return { weekday, minutes: hour * 60 + minute }
+}
+
+function isOutsideLectureHours(device: { id: string; name: string }, timestampMs: number) {
+  const { weekday, minutes } = getJstDayAndMinutes(timestampMs)
+  const schedule = getScheduleForDevice(device)
+  const activePeriods = schedule[weekday] ?? []
+  return !activePeriods.some(p => {
+    const slot = PERIOD_TIMES[p]
+    return slot && minutes >= slot.start && minutes <= slot.end
+  })
+}
+
+
+// デバイスごとの直近照度サンプルを保持（タブ切替時も継続判定を維持するため）
+const illuminationSamples = ref<Record<string, Array<{ time: number; lux: number }>>>({})
+const dismissedDeviceIds = ref<string[]>([])
+
+watch(devices, list => {
+  const nextSamples = { ...illuminationSamples.value }
+  const nextDismissed = new Set(dismissedDeviceIds.value)
+  const useFineHistory = !range.value && period.value !== '1w'
+
+  for (const device of list) {
+    const byTime = new Map<number, number>(
+      (nextSamples[device.id] ?? []).map(s => [s.time, s.lux])
+    )
+    if (useFineHistory) {
+      for (const point of device.history) {
+        if (typeof point.illumination === 'number') {
+          byTime.set(Date.parse(point.timestamp), point.illumination)
+        }
+      }
+    }
+    const latestIso = device.latest['@timestamp']
+    if (latestIso && typeof device.latest.illumination === 'number') {
+      byTime.set(Date.parse(latestIso), device.latest.illumination)
+      // 50 lx 未満に戻ったら非表示状態を解除し、次回点灯時に再通知できるようにする
+      if (device.latest.illumination < ILLUMINATION_THRESHOLD) {
+        nextDismissed.delete(device.id)
+      }
+    }
+
+    const cutoff = Date.now() - 60 * 60 * 1000
+    nextSamples[device.id] = [...byTime.entries()]
+      .filter(([time]) => time >= cutoff)
+      .sort((a, b) => a[0] - b[0])
+      .map(([time, lux]) => ({ time, lux }))
+  }
+
+  illuminationSamples.value = nextSamples
+  dismissedDeviceIds.value = [...nextDismissed]
+}, { immediate: true })
+
+function dismissAlert(deviceId: string) {
+  if (!dismissedDeviceIds.value.includes(deviceId)) {
+    dismissedDeviceIds.value = [...dismissedDeviceIds.value, deviceId]
+  }
+}
+
+const offHoursIlluminationAlerts = computed(() =>
+  devices.value.flatMap(device => {
+    if (device.stale || dismissedDeviceIds.value.includes(device.id)) return []
+    const currentLux = device.latest.illumination
+    const latestIso = device.latest['@timestamp']
+    if (!latestIso || typeof currentLux !== 'number' || currentLux < ILLUMINATION_THRESHOLD) return []
+
+    const latestTime = Date.parse(latestIso)
+    if (!isOutsideLectureHours(device, latestTime)) return []
+
+    // 最新時刻から15分〜25分前の間に起点サンプルがあり、そこから最新まで全て 50 lx 以上かつ講義時間外か確認
+    const samples = illuminationSamples.value[device.id] ?? []
+    const windowStart = latestTime - CONTINUOUS_DURATION_MS
+    const earliestLookback = latestTime - 25 * 60 * 1000
+    const anchor = [...samples]
+      .reverse()
+      .find(s => s.time <= windowStart && s.time >= earliestLookback)
+    if (!anchor) return []
+
+    const span = samples.filter(s => s.time >= anchor.time && s.time <= latestTime)
+    const sustained = span.length >= 2 && span.every(
+      s => s.lux >= ILLUMINATION_THRESHOLD && isOutsideLectureHours(device, s.time)
+    )
+    if (!sustained) return []
+
+    return [{
+      deviceId: device.id,
+      deviceName: device.name,
+      illumination: currentLux,
+      startedAt: new Date(anchor.time).toISOString(),
+      detectedAt: latestIso,
+    }]
+  })
+)
+
+
 const visible = computed(() => devices.value.filter(d => !selected.value.includes(d.id)))
 const historyReady = computed(() => result.value?.key === queryKey.value)
 const hasHistory = computed(() => historyReady.value && (Boolean(outdoor.value?.length) || visible.value.some(d => d.history.some(p => p[chartMetric.value] !== null || (rightMetric.value && p[rightMetric.value] !== null)))))
@@ -219,6 +372,20 @@ onBeforeUnmount(() => clearInterval(timer))
     <div class="workspace">
       <header class="topbar"><span>ワークスペース <b>/</b> 環境モニター</span><button class="theme-button" :aria-label="dark ? 'ライトモードに切り替え' : 'ダークモードに切り替え'" @click="dark = !dark">{{ dark ? '☀' : '☾' }}</button></header>
       <main>
+        <div
+          v-for="alert in offHoursIlluminationAlerts"
+          :key="alert.deviceId"
+          class="notice error"
+          role="alert"
+        >
+          <span>
+            講義時間外に照度 50 lx 以上が15分以上継続しています —
+            <strong>{{ alert.deviceName }}</strong>: 現在 {{ format(alert.illumination, 0) }} lx
+            （検知開始: {{ date(alert.startedAt) }} JST）
+          </span>
+          <button type="button" @click="dismissAlert(alert.deviceId)">閉じる</button>
+        </div>
+      
         <div class="page-heading"><div><p class="eyebrow">YOUR SPACE, AT A GLANCE</p><h1>{{ tab === 'history' ? '測定履歴' : '環境ダッシュボード' }}</h1><p class="description">部屋の今を知り、環境の変化を見つける。</p></div><button class="refresh" :disabled="collecting || status === 'pending'" :aria-busy="collecting" @click="collectNow()"><span :class="{ spinning: collecting || status === 'pending' }">↻</span> {{ collecting ? '取得中…' : status === 'pending' ? '更新中' : 'データを更新' }}</button></div>
 
         <div v-if="collectionError" class="notice error" role="alert">{{ collectionError }}</div>
